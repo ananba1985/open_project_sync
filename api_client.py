@@ -28,7 +28,9 @@ class OpenProjectClient:
         self._custom_fields_cache = None
         self._types_cache = None
         self._statuses_cache = None
-        self._projects_cache = None
+        self._projects_cache = {}
+        self._projects_lock = threading.Lock()
+        self._project_request_id = 0
         self._project_form_config_cache = {}
         self._field_name_to_id_cache = {}  # 字段名称到ID的映射缓存
         self._cities_cache = None  # 城市列表缓存
@@ -58,147 +60,70 @@ class OpenProjectClient:
         self.update_credentials(self.api_url, self.api_token)
     
     def update_credentials(self, api_url, api_token):
-        """更新API凭证"""
-        self.api_url = api_url.rstrip("/")  # 移除末尾的斜杠
-        self.api_token = api_token
-        
-        # 设置认证
-        self.auth = ('apikey', self.api_token)
-        
-        # 同时设置Basic认证头，以备不支持auth参数的情况
-        if self.api_token:
-            auth_str = base64.b64encode(f"apikey:{self.api_token}".encode()).decode()
-            self.headers = {"Content-Type": "application/json", "Authorization": f"Basic {auth_str}"}
-            # 更新会话的默认头信息
+        """更新 API 连接并清除旧连接的缓存。"""
+        with self._projects_lock:
+            self.api_url = api_url.rstrip("/")
+            self.api_token = api_token
+            self.auth = ('apikey', self.api_token)
+
+            self.headers = {"Content-Type": "application/json"}
+            if self.api_token:
+                auth_str = base64.b64encode(f"apikey:{self.api_token}".encode()).decode()
+                self.headers["Authorization"] = f"Basic {auth_str}"
+            self._session.headers.pop("Authorization", None)
             self._session.headers.update(self.headers)
-        
-        print(f"API凭证已更新: URL={self.api_url}, Token={self.api_token[:5] if self.api_token else None}...")
-        
-        # 清空所有缓存
-        self._projects_cache = None
+            self._projects_cache = {}
+
         self._project_form_config_cache = {}
         self._custom_fields_cache = None
         self._types_cache = None
         self._statuses_cache = None
         self._field_name_to_id_cache = {}
         self._cities_cache = None
-        
-        # 删除所有特定的缓存属性，确保完全重置状态
-        for cache_attr in ['_city_field_id_cache', '_loading_projects', '_loading_projects_callbacks', '_last_work_packages_total']:
+        for cache_attr in ('_city_field_id_cache', '_last_work_packages_total'):
             if hasattr(self, cache_attr):
-                if cache_attr == '_loading_projects':
-                    self._loading_projects = False
-                    self._loading_projects_callbacks = []
-                else:
-                    delattr(self, cache_attr)
-        
-        print("所有缓存已清空，将在下次请求时重新获取数据")
-    
+                delattr(self, cache_attr)
+
+        print("OpenProject API 连接已更新，缓存已清空")
+
     def get_projects(self, force_refresh=False, page=1, page_size=100):
-        """获取所有项目列表
-        
-        Args:
-            force_refresh: 是否强制刷新缓存
-            page: 页码
-            page_size: 每页数量
-        """
-        start_time = time.time()
-        
-        # 添加缓存属性
-        if not hasattr(self, '_projects_cache'):
-            self._projects_cache = None
-            
-        # 添加标志记录是否正在加载项目列表
-        if not hasattr(self, '_loading_projects'):
-            self._loading_projects = False
-            self._loading_projects_callbacks = []
-            
-        # 如果正在加载，添加回调等待结果
-        if self._loading_projects:
-            print("项目列表正在加载中，等待结果...")
-            def callback(projects):
-                return projects
-            self._loading_projects_callbacks.append(callback)
-            # 休眠一段时间等待结果，同时处理事件以保持UI响应
-            while self._loading_projects and len(self._loading_projects_callbacks) > 0:
-                time.sleep(0.1)
-                if _HAS_PYQT:
-                    QApplication.processEvents()
-            return self._projects_cache
-            
-        # 如果有缓存且不需要强制刷新，直接返回缓存
-        if self._projects_cache is not None and not force_refresh:
-            end_time = time.time()
-            print(f"从缓存获取项目列表耗时: {end_time - start_time:.2f}秒")
-            return self._projects_cache
-        
-        # 设置加载标志
-        self._loading_projects = True
-        
-        print("开始请求项目列表...")
-        url = f"{self.api_url}/api/v3/projects"
-        params = {
-            "pageSize": page_size,
-            "offset": (page - 1) * page_size
-        }
-        
+        """获取指定页的项目。强制刷新只更新该页的缓存。"""
+        cache_key = (page, page_size)
+        with self._projects_lock:
+            # 替换字典会使连接变更前发出的请求失效。
+            cache = self._projects_cache
+            cached = cache.get(cache_key)
+            if cached is not None and not force_refresh:
+                return cached[1]
+            self._project_request_id += 1
+            request_id = self._project_request_id
+            url = f"{self.api_url}/api/v3/projects"
+            auth = self.auth
+
+        # OpenProject 的 offset 是从 1 开始的页号。
+        params = {"pageSize": page_size, "offset": page}
         if self._debug_mode:
-            print(f"正在请求: {url}")
-            print(f"请求参数: {params}")
-            
+            print(f"请求项目列表参数: {params}")
+
         try:
-            # 使用auth参数进行认证
-            print(f"开始发送网络请求: {time.strftime('%H:%M:%S')}")
-            req_start = time.time()
-            
-            # 在请求前允许UI更新
-            if _HAS_PYQT:
-                QApplication.processEvents()
-            
-            # 使用会话进行请求
-            response = self._session.get(
-                url, 
-                params=params,
-                auth=self.auth
-            )
-            
-            # 请求后再次允许UI更新
-            if _HAS_PYQT:
-                QApplication.processEvents()
-            
-            req_end = time.time()
-            print(f"请求耗时: {req_end - req_start:.2f}秒")
-            
-            # 处理响应
-            if response.status_code == 200:
-                result = response.json()
-                projects = result.get("_embedded", {}).get("elements", [])
-                self._projects_cache = projects
-                end_time = time.time()
-                print(f"获取项目列表完成，共 {len(projects)} 个项目，总耗时: {end_time - start_time:.2f}秒")
-                
-                # 处理所有等待的回调
-                for callback in self._loading_projects_callbacks:
-                    callback(projects)
-                self._loading_projects_callbacks = []
-                
-                # 清除加载标志
-                self._loading_projects = False
-                
-                return projects
-            else:
-                print(f"请求失败: {response.status_code} - {response.text}")
-                # 清除加载标志和回调
-                self._loading_projects = False
-                self._loading_projects_callbacks = []
+            response = self._session.get(url, params=params, auth=auth)
+            if response.status_code != 200:
+                print(f"请求项目列表失败: HTTP {response.status_code}")
                 return []
-        except Exception as e:
-            print(f"请求出错: {str(e)}")
-            # 清除加载标志和回调
-            self._loading_projects = False
-            self._loading_projects_callbacks = []
+            projects = response.json().get("_embedded", {}).get("elements", [])
+        except Exception as error:
+            print(f"请求项目列表出错: {error}")
             return []
-            
+
+        with self._projects_lock:
+            if cache is not self._projects_cache:
+                return []
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] > request_id:
+                return cached[1]
+            cache[cache_key] = (request_id, projects)
+        return projects
+
     def get_custom_fields(self):
         """获取自定义字段列表"""
         # 使用已有的缓存属性

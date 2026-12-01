@@ -220,7 +220,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "关于", 
                          "OpenProject 数据同步工具\n\n"
                          "这是一个用于管理OpenProject项目和工作包的工具。\n"
-                         "版本: 1.0.0")
+                         "版本: 1.0.1")
     
     def closeEvent(self, event):
         """关闭窗口事件"""
